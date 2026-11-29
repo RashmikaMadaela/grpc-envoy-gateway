@@ -1,0 +1,14 @@
+# buf.gen.yaml — what code `buf generate` produces from the protos.
+# Each plugin is a separate program (installed in ~/go/bin) that receives the
+# parsed .proto files from buf and writes source code.
+version: v2
+clean: true # wipe gen/go first, so deleted protos don't leave stale code behind
+plugins:
+  # Messages -> Go structs + (un)marshalling code.        Output: *.pb.go
+  - local: protoc-gen-go
+    out: gen/go
+    opt: paths=source_relative
+  # Services -> client stub + server interface.          Output: *_grpc.pb.go
+  - local: protoc-gen-go-grpc
+    out: gen/go
+    opt: paths=source_relative

@@ -1,0 +1,13 @@
+# buf.yaml — configures the protobuf "module" (the set of .proto files we own).
+# buf replaces hand-written `protoc` command lines with a project config and adds:
+#   buf lint      -> style/consistency rules (naming, versioned packages, ...)
+#   buf breaking  -> compares against git history to catch wire-breaking changes
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

@@ -1,0 +1,80 @@
+// =============================================================================
+// users.proto — the API contract for the Users service.
+//
+// This file is the SINGLE SOURCE OF TRUTH for the API. From it we generate:
+//   * Go message structs            (protoc-gen-go      -> users.pb.go)
+//   * Go client stub + server iface (protoc-gen-go-grpc -> users_grpc.pb.go)
+// In a later milestone (REST transcoding) it also produces a "descriptor set"
+// that Envoy loads so it can understand these messages.
+//
+// Read docs/01-grpc-fundamentals.md alongside this file.
+// =============================================================================
+
+// proto3 is the current syntax. Every field is optional on the wire: an unset
+// field simply decodes to its zero value ("" / 0 / false / nil).
+syntax = "proto3";
+
+// The package becomes part of every RPC's URL path on the wire:
+//
+//     /<package>.<Service>/<Method>   ->   /users.v1.UserService/GetUser
+//
+// That path is exactly what Envoy routes on. The "v1" suffix is a versioning
+// convention: a breaking change would be published as users.v2, side by side.
+package users.v1;
+
+// Import path and package name of the generated Go code.
+option go_package = "github.com/RashmikaMadaela/grpc-envoy-gateway/gen/go/users/v1;usersv1";
+
+// A service groups RPC methods. Each `rpc` is one remote procedure.
+// All three are UNARY: exactly one request message in, one response out.
+// Streaming variants (the `stream` keyword) come in a later milestone.
+service UserService {
+  // Look up a single user by id. Returns NOT_FOUND if it doesn't exist.
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+
+  // List all users.
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+
+  // Create a user. Returns INVALID_ARGUMENT if name or email are invalid.
+  rpc CreateUser(CreateUserRequest) returns (CreateUserResponse);
+}
+
+// A message is a typed record. Each field is:  <type> <name> = <field number>;
+//
+// The FIELD NUMBER (1, 2, 3...), not the name, is what is written on the wire.
+// That is why protobuf is compact, and why you must NEVER change or reuse a
+// field number once clients exist. Renaming a field is wire-safe; renumbering
+// is not. (`buf breaking` catches this for you.)
+message User {
+  string id = 1;
+  string name = 2;
+  string email = 3;
+}
+
+// Convention (enforced by `buf lint`): every RPC gets its own dedicated
+// <Method>Request / <Method>Response messages, even if they look trivial,
+// so one RPC can evolve without affecting another.
+message GetUserRequest {
+  string id = 1;
+}
+
+message GetUserResponse {
+  User user = 1;
+}
+
+// Empty for now; a real API would add pagination (page_size, page_token).
+message ListUsersRequest {}
+
+message ListUsersResponse {
+  // `repeated` = a list. In Go this becomes []*User.
+  repeated User users = 1;
+}
+
+message CreateUserRequest {
+  string name = 1;
+  string email = 2;
+}
+
+message CreateUserResponse {
+  User user = 1;
+}
