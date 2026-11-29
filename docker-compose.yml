@@ -1,0 +1,31 @@
+# docker-compose.yml — runs the whole system on one private Docker network.
+#
+#   your machine ──:8080──► envoy ──(private network, DNS name "users")──► users:50051
+#
+# Compose creates a network where each service is reachable by its NAME
+# ("users", "envoy"). That built-in DNS is what Envoy's STRICT_DNS cluster uses.
+name: grpc-envoy-gateway
+
+services:
+  # The gateway: the ONLY thing published to the host.
+  envoy:
+    build: ./envoy
+    ports:
+      - "8080:8080" # API (gRPC + later REST)
+      - "9901:9901" # admin UI — local learning only, never expose in production
+    depends_on:
+      - users
+
+  # The backend. Note: NO `ports:` section. It is reachable only from inside
+  # the Docker network, i.e. only through the gateway. That is the point of a
+  # gateway: one controlled entry point in front of private services.
+  users:
+    build:
+      context: .
+      args:
+        SERVICE: users
+    environment:
+      PORT: "50051"
+      # Artificial delay per call. Override from your shell for the timeout labs:
+      #   LATENCY=7s docker compose up -d users      (docs/04-labs.md)
+      LATENCY: "${LATENCY:-0s}"

@@ -1,0 +1,157 @@
+# =============================================================================
+# envoy.yaml — static configuration for the gateway (milestone v0.1.0)
+#
+# Request flow through this file:
+#
+#   client ──► LISTENER :8080
+#                └─ FILTER CHAIN
+#                     └─ HTTP CONNECTION MANAGER  (parses HTTP/1.1 + HTTP/2)
+#                          ├─ ROUTE CONFIG        (path prefix → cluster name)
+#                          └─ HTTP FILTERS        (only `router` for now)
+#                                 └─► CLUSTER "users_service"
+#                                        └─ ENDPOINTS users:50051 ──► Go service
+#
+# Vocabulary: "downstream" = the client side (who connects TO Envoy);
+#             "upstream"   = the backend side (who Envoy connects TO).
+# Full walkthrough: docs/03-envoy-explained.md
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# ADMIN — Envoy's built-in operations API. NEVER expose this publicly.
+#   http://localhost:9901/clusters     backend hosts + their health
+#   http://localhost:9901/stats        thousands of counters/gauges
+#   http://localhost:9901/config_dump  the config Envoy is actually running
+# ---------------------------------------------------------------------------
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }
+
+# "static_resources" = config fixed at startup. In the final milestone we
+# replace this with "dynamic_resources" served by our own Go control plane (xDS).
+static_resources:
+
+  # -------------------------------------------------------------------------
+  # LISTENERS — the ports Envoy accepts downstream connections on.
+  # -------------------------------------------------------------------------
+  listeners:
+    - name: gateway_listener
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+
+      # A listener has one or more filter chains. A chain is a pipeline of
+      # NETWORK filters (L4, raw bytes). The one that matters for us is the
+      # HTTP connection manager, which turns bytes into HTTP requests.
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                # Every extension's config is a protobuf message; "@type" says which.
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+
+                # Prefix for this listener's stats, e.g. http.gateway.downstream_rq_total
+                stat_prefix: gateway
+
+                # AUTO = detect the protocol per connection: gRPC clients speak
+                # HTTP/2 in cleartext ("h2c"), curl speaks HTTP/1.1 — both work.
+                codec_type: AUTO
+
+                # Give every request a unique x-request-id (UUID) if it lacks one,
+                # forward it to the backend, and echo it in the response. This is
+                # the thread that ties gateway logs to service logs.
+                generate_request_id: true
+                always_set_request_id_in_response: true
+
+                # One line per request on Envoy's stdout (`docker compose logs envoy`).
+                #   %GRPC_STATUS%     gRPC status from the response trailers (OK, NotFound…)
+                #   %RESPONSE_FLAGS%  why Envoy itself failed a request, e.g.
+                #                     NR = no route, UH = no healthy upstream,
+                #                     UF = upstream connection failure, UT = upstream timeout
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "[%START_TIME%] \"%REQ(:METHOD)% %REQ(:PATH)% %PROTOCOL%\" http=%RESPONSE_CODE% grpc=%GRPC_STATUS% flags=%RESPONSE_FLAGS% cluster=%UPSTREAM_CLUSTER% upstream=%UPSTREAM_HOST% dur=%DURATION%ms req_id=%REQ(X-REQUEST-ID)%\n"
+
+                # ---------------------------------------------------------------
+                # ROUTES — decide which cluster a request goes to.
+                # A gRPC call is an HTTP/2 POST to /<package>.<Service>/<Method>,
+                # so routing by service = matching a path PREFIX. Envoy does not
+                # need the .proto file for this; it never looks inside the body.
+                # Routes are checked top to bottom; the first match wins.
+                # ---------------------------------------------------------------
+                route_config:
+                  name: gateway_routes
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"] # match any Host / :authority header
+                      routes:
+                        # Our API.
+                        - match: { prefix: "/users.v1.UserService/" }
+                          route:
+                            cluster: users_service
+                            # Max time for the whole upstream request. If it
+                            # elapses Envoy answers itself (504 / gRPC UNAVAILABLE,
+                            # flag UT). Compare with client deadlines in the labs.
+                            timeout: 5s
+
+                        # Server reflection, so `grpcurl localhost:8080 list` works
+                        # through the gateway. Fine with ONE backend; with several
+                        # services this becomes ambiguous (discussed in docs).
+                        - match: { prefix: "/grpc.reflection." }
+                          route: { cluster: users_service }
+
+                        # Standard health-check service, for clients/tools.
+                        - match: { prefix: "/grpc.health.v1.Health/" }
+                          route: { cluster: users_service }
+
+                      # Anything else (e.g. /foo.Bar/Baz) matches no route:
+                      # Envoy replies 404 itself, access log shows flags=NR.
+
+                # ---------------------------------------------------------------
+                # HTTP FILTERS — L7 middleware run on every request, in order.
+                # Later milestones add rate limiting, JWT auth and JSON↔gRPC
+                # transcoding here. `router` must always be LAST: it is the
+                # filter that actually forwards the request upstream.
+                # ---------------------------------------------------------------
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  # -------------------------------------------------------------------------
+  # CLUSTERS — named groups of upstream hosts that can serve a request.
+  # -------------------------------------------------------------------------
+  clusters:
+    - name: users_service
+
+      # How Envoy discovers the hosts. STRICT_DNS: resolve the hostname
+      # periodically and use EVERY IP returned as a separate host. In Docker
+      # Compose, the service name "users" resolves to its container(s), so this
+      # is our service discovery. (Scaling to N replicas → N hosts, milestone 3.)
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+
+      # How to choose among hosts. Irrelevant with one host; matters later.
+      lb_policy: ROUND_ROBIN
+
+      # Give up opening a TCP connection to a host after 1s.
+      connect_timeout: 1s
+
+      # gRPC REQUIRES HTTP/2. By default Envoy talks HTTP/1.1 to upstreams,
+      # which would break every call — so force HTTP/2 here.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+
+      # The actual addresses (an "endpoint" = one host:port).
+      load_assignment:
+        cluster_name: users_service
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: users, port_value: 50051 }
